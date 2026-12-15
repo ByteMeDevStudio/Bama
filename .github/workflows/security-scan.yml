@@ -1,0 +1,101 @@
+# Security scan (added Dec 2026 after the Strix incident).
+# Runs only inside GitHub's own runners. Sends no code anywhere and uses no secrets or API keys.
+# - gitleaks: open-source secret scanner, downloaded from its official GitHub release and
+#   checked against a pinned SHA-256 before it runs (no curl | bash).
+# - workflow guard: any change under .github/ fails this check, so you get GitHub's
+#   "run failed" email and can confirm the change was yours.
+name: Security scan
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 9 * * 1" # weekly full-history scan, Mondays
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: "8.28.0"
+  GITLEAKS_SHA256: "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb"
+
+jobs:
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks (pinned + checksum verified)
+        run: |
+          set -euo pipefail
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o /tmp/gitleaks.tgz "$url"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          range="--all"
+          if [ "$EVENT" = "push" ] && echo "${BEFORE:-0}" | grep -qE '^0+$'; then
+            # new branch: only commits not already on the default branch
+            mb="$(git merge-base "origin/${DEFAULT_BRANCH}" "$AFTER" 2>/dev/null || true)"
+            [ -n "$mb" ] && [ "$mb" != "$AFTER" ] && BEFORE="$mb"
+          fi
+          if [ "$EVENT" = "push" ] && [ -n "${BEFORE:-}" ] && ! echo "$BEFORE" | grep -qE '^0+$'; then
+            range="${BEFORE}..${AFTER}"
+          elif [ "$EVENT" = "pull_request" ]; then
+            range="${PR_BASE}..${AFTER}"
+          fi
+          echo "Scanning: $range"
+          /tmp/gitleaks git . --log-opts="$range" --redact --no-banner --exit-code 1
+
+  workflow-guard:
+    name: Workflow change guard
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fail if anything under .github/ changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          ACTOR: ${{ github.actor }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          base="$BEFORE"
+          [ "$EVENT" = "pull_request" ] && base="$PR_BASE"
+          if [ -z "${base:-}" ] || echo "$base" | grep -qE '^0+$'; then
+            # new branch: compare with where it left the default branch
+            base="$(git merge-base "origin/${DEFAULT_BRANCH}" "$AFTER" 2>/dev/null || git rev-list --max-parents=0 "$AFTER" | tail -1)"
+          fi
+          changed="$(git diff --name-only "$base" "$AFTER" -- .github/ || true)"
+          if [ -n "$changed" ]; then
+            echo "::error::Files under .github/ changed (pushed by $ACTOR). Confirm this was you:"
+            echo "$changed"
+            exit 1
+          fi
+          echo "No workflow or GitHub config changes."
